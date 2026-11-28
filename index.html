@@ -30,8 +30,11 @@
       image-rendering: pixelated; image-rendering: crisp-edges;
     }
     #hud, #overlays { position: absolute; inset: 0; }
-    #hud { pointer-events: none; }
-    #hud button, #hud input, #hud .hit { pointer-events: auto; }
+    #hud { pointer-events: none; z-index: 6; }
+    #hud button, #hud input, #hud .hit { pointer-events: auto; touch-action: manipulation; }
+    #overlays { z-index: 5; pointer-events: none; }
+    .screen { pointer-events: none; }
+    .screen:not(.hidden) { pointer-events: auto; z-index: 7; }
     .hidden { display: none !important; }
     .hud-top {
       position: absolute; top: 8px; left: 0; right: 0;
@@ -99,7 +102,7 @@
       pointer-events: auto; margin-top: env(safe-area-inset-top);
     }
     #btn-calib {
-      position: absolute; top: 8px; left: 8px; width: auto; padding: 0 10px; height: 36px;
+      position: absolute; top: 8px; left: 8px; right: auto; width: auto; padding: 0 10px; height: 36px;
       font-size: 12px; pointer-events: auto; margin-top: env(safe-area-inset-top);
     }
     #btn-fs-hud {
@@ -111,6 +114,15 @@
     }
     #gyro-status.ok { color: #7dffd2; }
     #gyro-status.bad { color: #ff8a7a; }
+    .ver {
+      margin-top: 10px; font-size: 12px; letter-spacing: 0.2em; color: #7a93a0;
+    }
+    #gyro-debug {
+      position: absolute; left: 50%; top: 46px; transform: translateX(-50%);
+      margin-top: env(safe-area-inset-top);
+      font-size: 11px; color: var(--hud); text-shadow: 0 0 6px #000;
+      white-space: nowrap; pointer-events: none; letter-spacing: 0.02em;
+    }
     .bottom-stat {
       position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
       display: flex; gap: 14px; align-items: flex-end;
@@ -125,7 +137,6 @@
     }
     .toast.show { opacity: 1; }
     .toast.warn { color: #ff6b6b; text-shadow: 0 0 16px #ff3b3b, 0 2px 0 #000; }
-    #overlays { z-index: 5; }
     .screen {
       position: absolute; inset: 0;
       background: linear-gradient(180deg, #06141e 0%, #0a1c22 50%, #081018 100%);
@@ -176,6 +187,7 @@
       </div>
     </div>
     <div class="lock-box" id="ui-lock"></div>
+    <div id="gyro-debug">β --  γ --  | tap 재보정</div>
     <div class="crosshair"><i></i><i></i><i></i><i></i></div>
     <div class="left-pane">
       <div class="throttle-box">
@@ -191,7 +203,7 @@
       <button class="pad-btn" id="btn-ab" type="button" style="width:76px;height:36px;font-size:11px;">애프터버너</button>
     </div>
     <div class="right-pane">
-      <button class="fire-btn" id="btn-msl" type="button" disabled>미사일</button>
+      <button class="fire-btn" id="btn-msl" type="button">미사일</button>
       <button class="fire-btn" id="btn-gun" type="button">기총</button>
     </div>
     <div class="bottom-stat">
@@ -214,6 +226,7 @@
         • PC는 WASD/방향키, 마우스, 스페이스(기총), F(미사일), Shift(애프터버너), Q/E(출력).
       </div>
       <div id="gyro-status">자이로: 확인 중...</div>
+      <div class="ver" id="ver">v3</div>
       <div class="row-btns">
         <button class="big" id="btn-start" type="button">시 작</button>
         <button class="big" id="btn-fs-title" type="button">전체화면</button>
@@ -276,7 +289,7 @@
     var time = 0, lastT = 0;
 
     var player, input, world;
-    var gyro = { have: false, absOk: false, checked: false, rawP: 0, rawR: 0, calP: 0, calR: 0, stickX: 0, stickY: 0 };
+    var gyro = { have: false, absOk: false, checked: false, rawP: 0, rawR: 0, calP: 0, calR: 0, stickX: 0, stickY: 0, beta: null, gamma: null, alpha: null, at: 0 };
     var keys = Object.create(null);
     var mouse = { x: 0, y: 0, down: false, active: false };
     var touchSteer = { active: false, x: 0, y: 0, id: null };
@@ -422,10 +435,14 @@
     }
 
     function applyOrient(e, fromAbs) {
+      if (e && e.beta != null) gyro.beta = e.beta;
+      if (e && e.gamma != null) gyro.gamma = e.gamma;
+      if (e && e.alpha != null) gyro.alpha = e.alpha;
+      gyro.at = Date.now();
       var raw = computeRawTilt(e);
-      if (!raw) return;
+      if (!raw) { updateGyroStatus(); return; }
       if (fromAbs) gyro.absOk = true;
-      else if (gyro.absOk) return;
+      else if (gyro.absOk) { updateGyroStatus(); return; }
       gyro.have = true;
       gyro.rawP = raw.pitch;
       gyro.rawR = raw.roll;
@@ -435,8 +452,15 @@
     function onOrient(e) { applyOrient(e, false); }
     function onOrientAbs(e) { applyOrient(e, true); }
 
+    function fmtAng(v) {
+      return (v == null || isNaN(v)) ? '--' : (Math.round(v * 10) / 10).toFixed(1);
+    }
+
     function updateGyroStatus() {
       var el = document.getElementById('gyro-status');
+      var dbg = document.getElementById('gyro-debug');
+      var line = 'β ' + fmtAng(gyro.beta) + '  γ ' + fmtAng(gyro.gamma) + '  | tap 재보정';
+      if (dbg) dbg.textContent = line;
       if (!el) return;
       var secure = false;
       try { secure = !!window.isSecureContext; } catch (err) {}
@@ -454,10 +478,11 @@
     }
 
     function bindGyroListeners() {
+      var opts = { capture: true, passive: true };
       window.removeEventListener('deviceorientation', onOrient, true);
       window.removeEventListener('deviceorientationabsolute', onOrientAbs, true);
-      window.addEventListener('deviceorientation', onOrient, true);
-      window.addEventListener('deviceorientationabsolute', onOrientAbs, true);
+      window.addEventListener('deviceorientation', onOrient, opts);
+      window.addEventListener('deviceorientationabsolute', onOrientAbs, opts);
     }
 
     function calibrate(silent) {
@@ -1069,7 +1094,7 @@
         lock.textContent = '';
         lock.className = 'lock-box';
       }
-      mslBtn.disabled = !(player.locked && player.missiles > 0);
+      mslBtn.disabled = false;
       if (player.locked && player.missiles > 0) mslBtn.classList.add('ready');
       else mslBtn.classList.remove('ready');
       var ab = document.getElementById('btn-ab');
@@ -1464,21 +1489,37 @@
     }
 
     function bindHold(el, on, off) {
+      var held = false;
       function start(ev) {
-        ev.preventDefault();
+        if (ev.type.indexOf('touch') === 0 && ev.pointerType) return;
+        if (held && ev.type.indexOf('touch') === 0) {
+          if (ev.cancelable) ev.preventDefault();
+          return;
+        }
+        if (ev.cancelable) ev.preventDefault();
+        ev.stopPropagation();
+        held = true;
         on();
-        try { el.setPointerCapture(ev.pointerId); } catch (err) {}
+        if (ev.pointerId != null) {
+          try { el.setPointerCapture(ev.pointerId); } catch (err) {}
+        }
       }
       function end(ev) {
-        ev.preventDefault();
+        if (ev && ev.cancelable) ev.preventDefault();
+        if (!held) return;
+        held = false;
         off();
       }
       el.addEventListener('pointerdown', start);
       el.addEventListener('pointerup', end);
       el.addEventListener('pointercancel', end);
+      el.addEventListener('lostpointercapture', end);
       el.addEventListener('pointerleave', function (ev) {
-        if (el.hasPointerCapture && el.hasPointerCapture(ev.pointerId)) end(ev);
+        if (el.hasPointerCapture && ev.pointerId != null && el.hasPointerCapture(ev.pointerId)) end(ev);
       });
+      el.addEventListener('touchstart', start, { passive: false });
+      el.addEventListener('touchend', end, { passive: false });
+      el.addEventListener('touchcancel', end, { passive: false });
     }
 
     bindHold(document.getElementById('btn-gun'), function () {
@@ -1489,10 +1530,15 @@
       document.getElementById('btn-gun').classList.remove('held');
     });
 
-    document.getElementById('btn-msl').addEventListener('pointerdown', function (ev) {
-      ev.preventDefault();
+    function onMsl(ev) {
+      if (ev.cancelable) ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.type === 'touchstart' && ev.pointerType) return;
       launchPlayerMissile();
-    });
+      if (player && !player.locked) showToast('조준선에 적을 담아 록온하세요', '', 1.0);
+    }
+    document.getElementById('btn-msl').addEventListener('pointerdown', onMsl);
+    document.getElementById('btn-msl').addEventListener('touchstart', onMsl, { passive: false });
 
     bindHold(document.getElementById('btn-ab'), function () {
       player._abHold = true;
@@ -1680,6 +1726,34 @@
     bindGyroListeners();
     updateGyroStatus();
     setTimeout(function () { gyro.checked = true; updateGyroStatus(); }, 1600);
+    window.__dg = function () {
+      return {
+        mode: mode,
+        version: 'v3',
+        throttle: player ? player.throttle : null,
+        missiles: player ? player.missiles : null,
+        locked: player ? player.locked : null,
+        yaw: player ? player.yaw : null,
+        pitch: player ? player.pitch : null,
+        roll: player ? player.roll : null,
+        gyroHave: gyro.have,
+        stickX: gyro.stickX,
+        stickY: gyro.stickY,
+        beta: gyro.beta,
+        gamma: gyro.gamma,
+        rawP: gyro.rawP,
+        rawR: gyro.rawR
+      };
+    };
+    window.__dg.lockFire = function () {
+      if (!world.enemies.length) spawnEnemy(true);
+      player.locked = true;
+      player.lockId = world.enemies[0].id;
+      player.mslCd = 0;
+      var before = player.missiles;
+      launchPlayerMissile();
+      return { before: before, after: player.missiles, lockedAfter: player.locked };
+    };
     resetGame();
     resize();
     requestAnimationFrame(loop);
