@@ -233,7 +233,7 @@ tap 재보정</div>
         • PC는 WASD/방향키, 마우스, 스페이스(기총), F(미사일), Shift(애프터버너), Q/E(출력).
       </div>
       <div id="gyro-status">자이로: 확인 중...</div>
-      <div class="ver" id="ver">v5</div>
+      <div class="ver" id="ver">v6</div>
       <div class="row-btns">
         <button class="big" id="btn-start" type="button">시 작</button>
         <button class="big" id="btn-fs-title" type="button">전체화면</button>
@@ -420,7 +420,9 @@ tap 재보정</div>
     window.addEventListener('resize', resize);
     window.addEventListener('orientationchange', function () { setTimeout(resize, 200); });
 
+    var angleOverride = null;
     function screenAngle() {
+      if (angleOverride != null) return angleOverride;
       if (screen.orientation && typeof screen.orientation.angle === 'number') return screen.orientation.angle;
       if (typeof window.orientation === 'number') return window.orientation;
       return (window.innerWidth > window.innerHeight) ? 90 : 0;
@@ -446,8 +448,44 @@ tap 재보정</div>
       if (!isFinite(ax + ay + az)) return null;
       var rad = 180 / Math.PI;
       var beta = Math.atan2(ay, Math.sqrt(ax * ax + az * az)) * rad;
-      var gamma = Math.atan2(-ax, Math.sqrt(ay * ay + az * az)) * rad;
+      // Keep az sign so forward/back tilt is distinct (old hypot form lost it).
+      var gamma = Math.atan2(-ax, az) * rad;
       return { beta: beta, gamma: gamma };
+    }
+
+    // DeviceMotion / gravity is in the device frame, not the screen frame.
+    // Map into screen axes then extract pitch (top toward/away) and roll (left/right)
+    // so landscape Fold8 up/down is not lost the way beta/gamma remaps were.
+    function accToScreenPR(ax, ay, az) {
+      if (ax == null || ay == null || az == null) return null;
+      if (!isFinite(ax + ay + az)) return null;
+      var angle = ((screenAngle() % 360) + 360) % 360;
+      var sx, sy, sz;
+      if (angle === 90) { sx = ay; sy = -ax; sz = az; }
+      else if (angle === 270) { sx = -ay; sy = ax; sz = az; }
+      else if (angle === 180) { sx = -ax; sy = -ay; sz = az; }
+      else { sx = ax; sy = ay; sz = az; }
+      var rad = 180 / Math.PI;
+      var roll = Math.atan2(sx, sy) * rad;
+      // Negative sz so sign matches existing portrait beta mapping (top away = nose down).
+      var pitch = Math.atan2(-sz, Math.sqrt(sx * sx + sy * sy)) * rad;
+      return { pitch: pitch, roll: roll };
+    }
+
+    function applyMotionAcc(ax, ay, az, src) {
+      var pr = accToScreenPR(ax, ay, az);
+      if (!pr) { updateGyroStatus(); return; }
+      if (!preferSrc(src)) { updateGyroStatus(); return; }
+      var bg = accToBetaGamma(ax, ay, az);
+      if (bg) { gyro.beta = bg.beta; gyro.gamma = bg.gamma; }
+      gyro.at = Date.now();
+      gyro.src = src;
+      gyro.lastPri = gyro.at;
+      gyro.have = true;
+      gyro.rawP = pr.pitch;
+      gyro.rawR = pr.roll;
+      updateGyroStick();
+      updateGyroStatus();
     }
 
     // Prefer Generic Sensor, then devicemotion, then deviceorientation.
@@ -493,9 +531,7 @@ tap 재보정</div>
       gyro.nMot += 1;
       var g = (e && (e.accelerationIncludingGravity || e.acceleration));
       if (!g) { updateGyroStatus(); return; }
-      var bg = accToBetaGamma(g.x, g.y, g.z);
-      if (!bg) { updateGyroStatus(); return; }
-      applyTilt(bg.beta, bg.gamma, 'mot');
+      applyMotionAcc(g.x, g.y, g.z, 'mot');
     }
 
     function startGenericSensors() {
@@ -504,9 +540,7 @@ tap 재보정</div>
       function hookAcc(sensor) {
         sensor.addEventListener('reading', function () {
           gyro.nSen += 1;
-          var bg = accToBetaGamma(sensor.x, sensor.y, sensor.z);
-          if (!bg) { updateGyroStatus(); return; }
-          applyTilt(bg.beta, bg.gamma, 'sen');
+          applyMotionAcc(sensor.x, sensor.y, sensor.z, 'sen');
         });
         sensor.addEventListener('error', function () {});
         sensor.start();
@@ -551,7 +585,7 @@ tap 재보정</div>
       var src = gyro.src ? ('  [' + gyro.src + ']') : '';
       var lines = [
         'evt ori:' + (gyro.nOri || 0) + '  mot:' + (gyro.nMot || 0) + '  sen:' + (gyro.nSen || 0),
-        'β: ' + fmtAng(gyro.beta) + '   γ: ' + fmtAng(gyro.gamma) + src,
+        'β: ' + fmtAng(gyro.beta) + '  γ: ' + fmtAng(gyro.gamma) + '  P:' + fmtAng(gyro.rawP) + ' R:' + fmtAng(gyro.rawR) + src,
         'tap 재보정'
       ];
       if (dbg) dbg.textContent = lines.join('\n');
@@ -1624,6 +1658,131 @@ tap 재보정</div>
       }
     }
 
+
+    function drawSkyLattice() {
+      // Retro pitch ladder + faint heading meridians in the sky only. Thin, low-alpha, center gap.
+      var k = (H * 0.55) / Math.tan(FOV * 0.5);
+      var yH = Math.tan(player.pitch) * k;
+      ctx.save();
+      ctx.translate(CX, CY);
+      ctx.rotate(-player.roll);
+      ctx.beginPath();
+      ctx.rect(-W, -H, W * 2, yH + H);
+      ctx.clip();
+
+      var deg, pr, y, w, col, tick;
+      ctx.lineCap = 'butt';
+      ctx.font = '11px monospace';
+      ctx.textBaseline = 'middle';
+      for (deg = 5; deg <= 80; deg += 5) {
+        pr = deg * Math.PI / 180;
+        y = -Math.tan(pr - player.pitch) * k;
+        if (y < -H * 0.95 || y > yH - 4) continue;
+        var major = deg % 10 === 0;
+        col = 'rgba(180, 235, 255,' + (major ? '0.48' : '0.28') + ')';
+        ctx.strokeStyle = col;
+        ctx.fillStyle = col;
+        ctx.lineWidth = major ? 1.5 : 1;
+        w = major ? W * 0.13 : W * 0.08;
+        tick = major ? 7 : 4;
+        ctx.beginPath();
+        ctx.moveTo(-w, y); ctx.lineTo(-14, y);
+        ctx.moveTo(14, y); ctx.lineTo(w, y);
+        ctx.moveTo(-w, y); ctx.lineTo(-w, y + tick);
+        ctx.moveTo(w, y); ctx.lineTo(w, y + tick);
+        ctx.stroke();
+        if (major) {
+          ctx.textAlign = 'left';
+          ctx.fillText('+' + deg, w + 5, y);
+          ctx.textAlign = 'right';
+          ctx.fillText('+' + deg, -w - 5, y);
+        }
+      }
+
+      // Faint heading meridians so yaw shows up in the sky
+      var step = 15 * Math.PI / 180, base, i, ang, x, top;
+      base = Math.round(player.yaw / step) * step;
+      ctx.strokeStyle = 'rgba(180, 230, 255, 0.26)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 7]);
+      top = -Math.tan(1.15 - player.pitch) * k;
+      if (top > -H) top = -H * 0.92;
+      for (i = -5; i <= 5; i++) {
+        ang = base + i * step - player.yaw;
+        if (Math.abs(ang) > 0.9) continue;
+        x = Math.tan(ang) * k;
+        ctx.beginPath();
+        ctx.moveTo(x, yH - 8);
+        ctx.lineTo(x, Math.max(top, -H * 0.92));
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    function drawEnemyMarkers() {
+      var i, e, v, pr, dist, on, sz, x0, y0, x1, y1, L, locked;
+      var margin = 26, sx, sy, ang, dx, dy, tx, ty, t, ax, ay, lx, ly;
+      ctx.save();
+      ctx.font = '11px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      for (i = 0; i < world.enemies.length; i++) {
+        e = world.enemies[i];
+        if (!e || !e.alive) continue;
+        v = worldToView(e.x, e.y, e.z);
+        if (!v) continue;
+        dist = Math.hypot(e.x - player.x, e.y - player.y, e.z - player.z);
+        locked = !!(player.locked && player.lockId === e.id);
+        pr = v.z > 0.8 ? project(v) : null;
+        on = pr && v.z > 2 && pr.x > 8 && pr.x < W - 8 && pr.y > 8 && pr.y < H - 8;
+        if (on) {
+          sz = clamp(28 + 700 / Math.max(14, v.z), 34, 88);
+          ctx.strokeStyle = locked ? 'rgba(255, 90, 90, 0.95)' : 'rgba(255, 214, 80, 0.92)';
+          ctx.lineWidth = locked ? 2.4 : 2;
+          x0 = pr.x - sz; y0 = pr.y - sz; x1 = pr.x + sz; y1 = pr.y + sz;
+          L = sz * 0.38;
+          ctx.beginPath();
+          ctx.moveTo(x0, y0 + L); ctx.lineTo(x0, y0); ctx.lineTo(x0 + L, y0);
+          ctx.moveTo(x1 - L, y0); ctx.lineTo(x1, y0); ctx.lineTo(x1, y0 + L);
+          ctx.moveTo(x1, y1 - L); ctx.lineTo(x1, y1); ctx.lineTo(x1 - L, y1);
+          ctx.moveTo(x0 + L, y1); ctx.lineTo(x0, y1); ctx.lineTo(x0, y1 - L);
+          ctx.stroke();
+          ctx.fillStyle = locked ? 'rgba(255,140,120,0.95)' : 'rgba(255,230,140,0.95)';
+          ctx.fillText(Math.round(dist) + 'm', pr.x, y1 + 3);
+        } else {
+          sx = v.x; sy = -v.y;
+          if (v.z < 0.8) { sx = -sx; sy = -sy; }
+          if (Math.abs(sx) < 0.001 && Math.abs(sy) < 0.001) { sx = 1; sy = 0; }
+          ang = Math.atan2(sy, sx);
+          dx = Math.cos(ang); dy = Math.sin(ang);
+          tx = dx !== 0 ? ((dx > 0 ? W - margin : margin) - CX) / dx : 1e9;
+          ty = dy !== 0 ? ((dy > 0 ? H - margin : margin) - CY) / dy : 1e9;
+          t = Math.min(Math.abs(tx), Math.abs(ty));
+          ax = clamp(CX + dx * t, margin, W - margin);
+          ay = clamp(CY + dy * t, margin, H - margin);
+          ctx.save();
+          ctx.translate(ax, ay);
+          ctx.rotate(ang);
+          ctx.fillStyle = locked ? 'rgba(255,90,90,0.95)' : 'rgba(255,200,80,0.92)';
+          ctx.beginPath();
+          ctx.moveTo(11, 0);
+          ctx.lineTo(-7, 7);
+          ctx.lineTo(-3, 0);
+          ctx.lineTo(-7, -7);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+          ctx.fillStyle = 'rgba(255,230,140,0.88)';
+          ctx.font = '10px monospace';
+          lx = clamp(ax - dx * 18, 22, W - 22);
+          ly = clamp(ay - dy * 16, 12, H - 16);
+          ctx.fillText(Math.round(dist) + 'm', lx, ly);
+        }
+      }
+      ctx.restore();
+    }
+
     function render() {
       var shx = 0, shy = 0;
       if (player && player.shake > 0) {
@@ -1636,6 +1795,7 @@ tap 재보정</div>
         drawHorizonGround();
         drawSpeedField();
         drawClouds();
+        drawSkyLattice();
         var list = world.enemies.slice().sort(function (a, b) {
           var va = worldToView(a.x, a.y, a.z);
           var vb = worldToView(b.x, b.y, b.z);
@@ -1647,11 +1807,13 @@ tap 재보정</div>
         drawProjectiles();
         drawParts();
         drawCockpit();
+        drawEnemyMarkers();
       } else {
         if (!player) resetGame();
         drawHorizonGround();
         drawSpeedField();
         drawClouds();
+        drawSkyLattice();
         drawCockpit();
       }
       ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1938,7 +2100,7 @@ tap 재보정</div>
     window.__dg = function () {
       return {
         mode: mode,
-        version: 'v5',
+        version: 'v6',
         throttle: player ? player.throttle : null,
         missiles: player ? player.missiles : null,
         locked: player ? player.locked : null,
@@ -1958,6 +2120,14 @@ tap 재보정</div>
         nSen: gyro.nSen
       };
     };
+    window.__dg.setAngle = function (a) { angleOverride = a; return screenAngle(); };
+    window.__dg.calibrate = function () { calibrate(true); return { calP: gyro.calP, calR: gyro.calR }; };
+    window.__dg.injectMotion = function (x, y, z) {
+      gyro.nMot += 1;
+      applyMotionAcc(x, y, z, 'mot');
+      updateGyroStick();
+      return { rawP: gyro.rawP, rawR: gyro.rawR, stickX: gyro.stickX, stickY: gyro.stickY, src: gyro.src };
+    };
     window.__dg.lockFire = function () {
       if (!world.enemies.length) spawnEnemy(true);
       player.locked = true;
@@ -1969,9 +2139,9 @@ tap 재보정</div>
     };
     window.__dg.prepShot = function () {
       player.y = 110;
-      player.pitch = -0.34;
-      player.roll = 0.1;
-      player.yaw = 0.12;
+      player.pitch = -0.18;
+      player.roll = 0.08;
+      player.yaw = 0.08;
       player.throttle = 0.95;
       player.speed = 80;
       var f = fwd(), r = right(), i, origin, aim, side;
@@ -1989,7 +2159,17 @@ tap 재보정</div>
         aim = { x: player.x - origin.x, y: player.y - origin.y, z: player.z - origin.z };
         fireGun(origin, aim, false, rand(-8, 8));
       }
-      return { bullets: world.bullets.length, eBullets: world.eBullets.length, pitch: player.pitch };
+      if (!world.enemies.length) spawnEnemy(true);
+      var e0 = world.enemies[0];
+      e0.x = player.x + f.x * 88 + r.x * 8;
+      e0.y = player.y + f.y * 88 + 3;
+      e0.z = player.z + f.z * 88 + r.z * 8;
+      var e1 = world.enemies[1];
+      if (!e1) { spawnEnemy(true); e1 = world.enemies[world.enemies.length - 1]; }
+      e1.x = player.x + f.x * 70 + r.x * 110;
+      e1.y = player.y + f.y * 70;
+      e1.z = player.z + f.z * 70 + r.z * 110;
+      return { bullets: world.bullets.length, eBullets: world.eBullets.length, pitch: player.pitch, enemies: world.enemies.length };
     };
     resetGame();
     resize();
