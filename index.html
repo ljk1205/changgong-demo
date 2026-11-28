@@ -118,10 +118,15 @@
       margin-top: 10px; font-size: 12px; letter-spacing: 0.2em; color: #7a93a0;
     }
     #gyro-debug {
-      position: absolute; left: 50%; top: 46px; transform: translateX(-50%);
+      position: absolute; left: 8px; right: 8px; top: 44px; transform: none;
       margin-top: env(safe-area-inset-top);
-      font-size: 11px; color: var(--hud); text-shadow: 0 0 6px #000;
-      white-space: nowrap; pointer-events: none; letter-spacing: 0.02em;
+      max-width: calc(100vw - 16px);
+      font-size: 12px; line-height: 1.4; color: var(--hud);
+      text-shadow: 0 1px 2px #000, 0 0 6px #000;
+      white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+      text-align: center; pointer-events: none; z-index: 8;
+      background: rgba(0, 0, 0, 0.5); padding: 5px 8px; border-radius: 6px;
+      box-sizing: border-box;
     }
     .bottom-stat {
       position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
@@ -187,7 +192,9 @@
       </div>
     </div>
     <div class="lock-box" id="ui-lock"></div>
-    <div id="gyro-debug">β --  γ --  | tap 재보정</div>
+    <div id="gyro-debug">evt ori:0  mot:0  sen:0
+β: --   γ: --
+tap 재보정</div>
     <div class="crosshair"><i></i><i></i><i></i><i></i></div>
     <div class="left-pane">
       <div class="throttle-box">
@@ -226,7 +233,7 @@
         • PC는 WASD/방향키, 마우스, 스페이스(기총), F(미사일), Shift(애프터버너), Q/E(출력).
       </div>
       <div id="gyro-status">자이로: 확인 중...</div>
-      <div class="ver" id="ver">v3</div>
+      <div class="ver" id="ver">v5</div>
       <div class="row-btns">
         <button class="big" id="btn-start" type="button">시 작</button>
         <button class="big" id="btn-fs-title" type="button">전체화면</button>
@@ -289,7 +296,7 @@
     var time = 0, lastT = 0;
 
     var player, input, world;
-    var gyro = { have: false, absOk: false, checked: false, rawP: 0, rawR: 0, calP: 0, calR: 0, stickX: 0, stickY: 0, beta: null, gamma: null, alpha: null, at: 0 };
+    var gyro = { have: false, absOk: false, checked: false, rawP: 0, rawR: 0, calP: 0, calR: 0, stickX: 0, stickY: 0, beta: null, gamma: null, alpha: null, at: 0, src: '', nOri: 0, nMot: 0, nSen: 0, sensors: [], lastPri: 0 };
     var keys = Object.create(null);
     var mouse = { x: 0, y: 0, down: false, active: false };
     var touchSteer = { active: false, x: 0, y: 0, id: null };
@@ -422,7 +429,7 @@
     function computeRawTilt(e) {
       var beta = e.beta, gamma = e.gamma;
       if (beta == null || gamma == null) return null;
-      var angle = ((screen.orientation && screen.orientation.angle) || window.orientation || 0);
+      var angle = screenAngle();
       angle = ((angle % 360) + 360) % 360;
       var pitch, roll;
       // Remap beta/gamma so pitch is "tilt top of screen away/toward you"
@@ -434,23 +441,105 @@
       return { pitch: pitch, roll: roll };
     }
 
-    function applyOrient(e, fromAbs) {
-      if (e && e.beta != null) gyro.beta = e.beta;
-      if (e && e.gamma != null) gyro.gamma = e.gamma;
-      if (e && e.alpha != null) gyro.alpha = e.alpha;
+    function accToBetaGamma(ax, ay, az) {
+      if (ax == null || ay == null || az == null) return null;
+      if (!isFinite(ax + ay + az)) return null;
+      var rad = 180 / Math.PI;
+      var beta = Math.atan2(ay, Math.sqrt(ax * ax + az * az)) * rad;
+      var gamma = Math.atan2(-ax, Math.sqrt(ay * ay + az * az)) * rad;
+      return { beta: beta, gamma: gamma };
+    }
+
+    // Prefer Generic Sensor, then devicemotion, then deviceorientation.
+    function preferSrc(src) {
+      var pri = { sen: 3, mot: 2, ori: 1 };
+      var now = Date.now();
+      var cur = pri[gyro.src] || 0;
+      var next = pri[src] || 0;
+      if (next > cur) return true;
+      if (next === cur) return true;
+      return (now - gyro.lastPri) > 400;
+    }
+
+    function applyTilt(beta, gamma, src) {
+      if (beta == null || gamma == null) { updateGyroStatus(); return; }
+      if (!preferSrc(src)) { updateGyroStatus(); return; }
+      gyro.beta = beta;
+      gyro.gamma = gamma;
       gyro.at = Date.now();
-      var raw = computeRawTilt(e);
+      gyro.src = src;
+      gyro.lastPri = gyro.at;
+      var raw = computeRawTilt({ beta: beta, gamma: gamma });
       if (!raw) { updateGyroStatus(); return; }
-      if (fromAbs) gyro.absOk = true;
-      else if (gyro.absOk) { updateGyroStatus(); return; }
       gyro.have = true;
       gyro.rawP = raw.pitch;
       gyro.rawR = raw.roll;
       updateGyroStatus();
     }
 
+    function applyOrient(e, fromAbs) {
+      gyro.nOri += 1;
+      if (e && e.alpha != null) gyro.alpha = e.alpha;
+      if (e == null || e.beta == null || e.gamma == null) { updateGyroStatus(); return; }
+      if (fromAbs) gyro.absOk = true;
+      else if (gyro.absOk && preferSrc('ori') === false) { updateGyroStatus(); return; }
+      applyTilt(e.beta, e.gamma, 'ori');
+    }
+
     function onOrient(e) { applyOrient(e, false); }
     function onOrientAbs(e) { applyOrient(e, true); }
+
+    function onMotion(e) {
+      gyro.nMot += 1;
+      var g = (e && (e.accelerationIncludingGravity || e.acceleration));
+      if (!g) { updateGyroStatus(); return; }
+      var bg = accToBetaGamma(g.x, g.y, g.z);
+      if (!bg) { updateGyroStatus(); return; }
+      applyTilt(bg.beta, bg.gamma, 'mot');
+    }
+
+    function startGenericSensors() {
+      if (gyro.sensors && gyro.sensors.length) return;
+      gyro.sensors = [];
+      function hookAcc(sensor) {
+        sensor.addEventListener('reading', function () {
+          gyro.nSen += 1;
+          var bg = accToBetaGamma(sensor.x, sensor.y, sensor.z);
+          if (!bg) { updateGyroStatus(); return; }
+          applyTilt(bg.beta, bg.gamma, 'sen');
+        });
+        sensor.addEventListener('error', function () {});
+        sensor.start();
+        gyro.sensors.push(sensor);
+      }
+      try {
+        if (typeof GravitySensor === 'function') hookAcc(new GravitySensor({ frequency: 60 }));
+      } catch (err) {}
+      try {
+        if (typeof Accelerometer === 'function' && !gyro.sensors.length) {
+          hookAcc(new Accelerometer({ frequency: 60 }));
+        }
+      } catch (err) {}
+      try {
+        if (typeof RelativeOrientationSensor === 'function') {
+          var s = new RelativeOrientationSensor({ frequency: 60, referenceFrame: 'device' });
+          s.addEventListener('reading', function () {
+            gyro.nSen += 1;
+            var q = s.quaternion;
+            if (!q) return;
+            var x = q[0], y = q[1], z = q[2], w = q[3];
+            var beta = Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)) * 180 / Math.PI;
+            var sinr = 2 * (w * y - z * x);
+            sinr = Math.max(-1, Math.min(1, sinr));
+            var gamma = Math.asin(sinr) * 180 / Math.PI;
+            applyTilt(beta, gamma, 'sen');
+          });
+          s.addEventListener('error', function () {});
+          s.start();
+          gyro.sensors.push(s);
+        }
+      } catch (err) {}
+    }
 
     function fmtAng(v) {
       return (v == null || isNaN(v)) ? '--' : (Math.round(v * 10) / 10).toFixed(1);
@@ -459,13 +548,18 @@
     function updateGyroStatus() {
       var el = document.getElementById('gyro-status');
       var dbg = document.getElementById('gyro-debug');
-      var line = 'β ' + fmtAng(gyro.beta) + '  γ ' + fmtAng(gyro.gamma) + '  | tap 재보정';
-      if (dbg) dbg.textContent = line;
+      var src = gyro.src ? ('  [' + gyro.src + ']') : '';
+      var lines = [
+        'evt ori:' + (gyro.nOri || 0) + '  mot:' + (gyro.nMot || 0) + '  sen:' + (gyro.nSen || 0),
+        'β: ' + fmtAng(gyro.beta) + '   γ: ' + fmtAng(gyro.gamma) + src,
+        'tap 재보정'
+      ];
+      if (dbg) dbg.textContent = lines.join('\n');
       if (!el) return;
       var secure = false;
       try { secure = !!window.isSecureContext; } catch (err) {}
       if (gyro.have) {
-        el.textContent = '자이로: 작동 중';
+        el.textContent = '자이로: 작동 중' + (gyro.src ? ' (' + gyro.src + ')' : '');
         el.className = 'ok';
         el.id = 'gyro-status';
         return;
@@ -473,7 +567,7 @@
       el.className = 'bad';
       el.id = 'gyro-status';
       if (!secure) el.textContent = '자이로: 감지 안 됨 (https 필요)';
-      else if (gyro.checked) el.textContent = '자이로: 감지 안 됨 (https 필요)';
+      else if (gyro.checked) el.textContent = '자이로: 이벤트 없음 (동작 센서 권한을 허용해 주세요)';
       else el.textContent = '자이로: 확인 중...';
     }
 
@@ -481,8 +575,11 @@
       var opts = { capture: true, passive: true };
       window.removeEventListener('deviceorientation', onOrient, true);
       window.removeEventListener('deviceorientationabsolute', onOrientAbs, true);
+      window.removeEventListener('devicemotion', onMotion, true);
       window.addEventListener('deviceorientation', onOrient, opts);
       window.addEventListener('deviceorientationabsolute', onOrientAbs, opts);
+      window.addEventListener('devicemotion', onMotion, opts);
+      startGenericSensors();
     }
 
     function calibrate(silent) {
@@ -1106,42 +1203,43 @@
     function drawSky() {
       var g = ctx.createLinearGradient(0, 0, 0, H);
       var dusk = clamp(player.y / 600, 0, 1);
-      g.addColorStop(0, dusk > 0.6 ? '#0a1630' : '#1a3a68');
-      g.addColorStop(0.48, dusk > 0.6 ? '#163050' : '#4a7eab');
-      g.addColorStop(0.72, '#c4a070');
-      g.addColorStop(1, '#6b4a2a');
+      g.addColorStop(0, dusk > 0.6 ? '#07101c' : '#10284c');
+      g.addColorStop(0.42, dusk > 0.6 ? '#163050' : '#3a6ea8');
+      g.addColorStop(0.62, '#8eb7d4');
+      g.addColorStop(0.72, '#d4b07a');
+      g.addColorStop(1, '#3a2a18');
       ctx.fillStyle = g;
       ctx.fillRect(0, 0, W, H);
 
       var sun = project(worldToView(player.x + 400, player.y + 80, player.z + 900));
       if (sun) {
-        var rg = ctx.createRadialGradient(sun.x, sun.y, 2, sun.x, sun.y, 70);
+        var rg = ctx.createRadialGradient(sun.x, sun.y, 2, sun.x, sun.y, 80);
         rg.addColorStop(0, 'rgba(255,240,200,0.95)');
         rg.addColorStop(0.3, 'rgba(255,180,80,0.45)');
         rg.addColorStop(1, 'rgba(255,180,80,0)');
         ctx.fillStyle = rg;
         ctx.beginPath();
-        ctx.arc(sun.x, sun.y, 70, 0, 6.28);
+        ctx.arc(sun.x, sun.y, 80, 0, 6.28);
         ctx.fill();
       }
     }
 
     function drawHorizonGround() {
-      var k, ang, rad = 900, px, pz, py, v, pr, pts = [], baseY;
-      for (k = 0; k <= 40; k++) {
-        ang = player.yaw - 1.3 + (k / 40) * 2.6;
+      var k, ang, rad = 1100, px, pz, py, v, pr, pts = [];
+      for (k = 0; k <= 48; k++) {
+        ang = player.yaw - 1.35 + (k / 48) * 2.7;
         px = player.x + Math.sin(ang) * rad;
         pz = player.z + Math.cos(ang) * rad;
-        py = 20 + Math.abs(Math.sin(ang * 3.1 + 0.4)) * 90 + Math.abs(Math.sin(ang * 7.7)) * 40;
+        py = 8 + Math.abs(Math.sin(ang * 3.1 + 0.4)) * 70 + Math.abs(Math.sin(ang * 7.7)) * 32;
         v = worldToView(px, py, pz);
         pr = v && v.z > 1 ? project(v) : null;
         pts.push(pr);
       }
       ctx.beginPath();
-      var started = false, lastY = H * 0.6;
+      var started = false, lastY = H * 0.62, firstX = -20;
       for (k = 0; k < pts.length; k++) {
         if (!pts[k]) continue;
-        if (!started) { ctx.moveTo(pts[k].x, pts[k].y); started = true; }
+        if (!started) { ctx.moveTo(pts[k].x, pts[k].y); started = true; firstX = pts[k].x; }
         else ctx.lineTo(pts[k].x, pts[k].y);
         lastY = pts[k].y;
       }
@@ -1150,53 +1248,110 @@
         ctx.lineTo(W + 20, H + 20);
         ctx.lineTo(-20, H + 20);
         ctx.closePath();
-        var gg = ctx.createLinearGradient(0, H * 0.4, 0, H);
-        gg.addColorStop(0, '#4a5a3a');
-        gg.addColorStop(0.35, '#3a4a28');
-        gg.addColorStop(1, '#2a2418');
+        var gg = ctx.createLinearGradient(0, H * 0.35, 0, H);
+        gg.addColorStop(0, '#243318');
+        gg.addColorStop(0.35, '#1a2612');
+        gg.addColorStop(1, '#10160c');
         ctx.fillStyle = gg;
         ctx.fill();
+        // bright horizon reference
+        ctx.strokeStyle = 'rgba(230, 210, 140, 0.85)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        started = false;
+        for (k = 0; k < pts.length; k++) {
+          if (!pts[k]) { started = false; continue; }
+          if (!started) { ctx.moveTo(pts[k].x, pts[k].y); started = true; }
+          else ctx.lineTo(pts[k].x, pts[k].y);
+        }
+        ctx.stroke();
       }
 
-      var step = 36;
+      // Perspective ground GRID that scrolls with world position (sense of speed)
+      var step = 70;
       var gx = Math.floor(player.x / step) * step;
       var gz = Math.floor(player.z / step) * step;
-      var a, b, ia, ib, xa, za, segs;
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = 'rgba(40, 70, 30, 0.55)';
-      ctx.beginPath();
-      for (ia = -14; ia <= 14; ia++) {
-        segs = [];
-        for (ib = -14; ib <= 14; ib++) {
-          xa = gx + ia * step; za = gz + ib * step;
-          v = worldToView(xa, 0, za);
-          pr = v && v.z > 1.2 ? project(v) : null;
-          segs.push(pr);
-        }
-        for (ib = 1; ib < segs.length; ib++) {
-          a = segs[ib - 1]; b = segs[ib];
-          if (a && b) { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); }
+      var a, b, ia, ib, xa, za, segs, midz, fog, major;
+      function gridSegs(isXLine, majorOnly) {
+        var n = 26;
+        for (ia = -n; ia <= n; ia++) {
+          major = (ia % 4 === 0);
+          if (majorOnly !== major) continue;
+          segs = [];
+          for (ib = -n; ib <= n; ib++) {
+            if (isXLine) { xa = gx + ia * step; za = gz + ib * step; }
+            else { xa = gx + ib * step; za = gz + ia * step; }
+            v = worldToView(xa, 0.05, za);
+            pr = v && v.z > 2 ? project(v) : null;
+            segs.push(pr);
+          }
+          for (ib = 1; ib < segs.length; ib++) {
+            a = segs[ib - 1]; b = segs[ib];
+            if (!a || !b) continue;
+            midz = (a.z + b.z) * 0.5;
+            fog = clamp(1.2 - midz / 900, 0.18, 1);
+            ctx.strokeStyle = major
+              ? 'rgba(210, 255, 120,' + (0.95 * fog) + ')'
+              : 'rgba(140, 230, 150,' + (0.6 * fog) + ')';
+            ctx.lineWidth = major ? (midz < 160 ? 2.6 : 1.7) : 1.2;
+            ctx.beginPath();
+            ctx.moveTo(a.x, a.y);
+            ctx.lineTo(b.x, b.y);
+            ctx.stroke();
+          }
         }
       }
-      for (ib = -14; ib <= 14; ib++) {
-        segs = [];
-        for (ia = -14; ia <= 14; ia++) {
-          xa = gx + ia * step; za = gz + ib * step;
-          v = worldToView(xa, 0, za);
-          pr = v && v.z > 1.2 ? project(v) : null;
-          segs.push(pr);
-        }
-        for (ia = 1; ia < segs.length; ia++) {
-          a = segs[ia - 1]; b = segs[ia];
-          if (a && b) { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); }
+      gridSegs(true, false);
+      gridSegs(false, false);
+      gridSegs(true, true);
+      gridSegs(false, true);
+    }
+
+    function drawSpeedField() {
+      // World-locked dots/streaks that rush past with speed and tilt with attitude
+      var spacing = 85;
+      var ox = Math.floor(player.x / spacing);
+      var oy = Math.floor(player.y / spacing);
+      var oz = Math.floor(player.z / spacing);
+      var ix, iy, iz, h, x, y, z, v, pr, pb, s, f, back, len;
+      f = fwd();
+      len = Math.max(8, player.speed * 0.11);
+      ctx.lineCap = 'round';
+      for (ix = -7; ix <= 7; ix++) {
+        for (iy = -3; iy <= 5; iy++) {
+          for (iz = -7; iz <= 7; iz++) {
+            h = ((ox + ix) * 73856093 ^ (oy + iy) * 19349663 ^ (oz + iz) * 83492791) >>> 0;
+            if ((h % 6) !== 0) continue;
+            x = (ox + ix) * spacing + (h % 37) - 18;
+            y = (oy + iy) * spacing + ((h >> 5) % 31) - 15;
+            z = (oz + iz) * spacing + ((h >> 10) % 41) - 20;
+            if (y < 24) continue;
+            v = worldToView(x, y, z);
+            pr = v ? project(v) : null;
+            if (!pr) continue;
+            s = clamp(pr.s * 0.035, 1.2, 5);
+            ctx.globalAlpha = clamp(1.05 - pr.z / 520, 0.2, 0.9);
+            ctx.fillStyle = '#e8f4ff';
+            ctx.fillRect(pr.x - s * 0.5, pr.y - s * 0.5, s, s);
+            back = worldToView(x - f.x * len, y - f.y * len, z - f.z * len);
+            pb = back ? project(back) : null;
+            if (pb) {
+              ctx.strokeStyle = 'rgba(200,230,255,0.45)';
+              ctx.lineWidth = Math.max(1, s * 0.45);
+              ctx.beginPath();
+              ctx.moveTo(pr.x, pr.y);
+              ctx.lineTo(pb.x, pb.y);
+              ctx.stroke();
+            }
+          }
         }
       }
-      ctx.stroke();
+      ctx.globalAlpha = 1;
     }
 
     function drawClouds() {
-      var i, c, v, pr, w, h;
-      ctx.fillStyle = 'rgba(255,255,255,0.72)';
+      var i, c, v, pr, w, h, f, pb, back;
+      f = fwd();
       for (i = 0; i < world.clouds.length; i++) {
         c = world.clouds[i];
         v = worldToView(c.x, c.y, c.z);
@@ -1205,12 +1360,23 @@
         w = c.w * pr.s * 0.12;
         h = c.h * pr.s * 0.12;
         if (w < 2) continue;
-        ctx.globalAlpha = clamp(1.2 - pr.z / 900, 0.15, 0.8);
+        ctx.globalAlpha = clamp(1.2 - pr.z / 900, 0.2, 0.85);
+        ctx.fillStyle = 'rgba(255,255,255,0.88)';
         ctx.beginPath();
         ctx.ellipse(pr.x, pr.y, w, h, 0, 0, 6.28);
         ctx.ellipse(pr.x - w * 0.5, pr.y + h * 0.15, w * 0.6, h * 0.8, 0, 0, 6.28);
         ctx.ellipse(pr.x + w * 0.45, pr.y + h * 0.1, w * 0.55, h * 0.7, 0, 0, 6.28);
         ctx.fill();
+        back = worldToView(c.x - f.x * player.speed * 0.15, c.y, c.z - f.z * player.speed * 0.15);
+        pb = back ? project(back) : null;
+        if (pb && player.speed > 28) {
+          ctx.strokeStyle = 'rgba(255,255,255,0.2)';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(pr.x, pr.y);
+          ctx.lineTo(pb.x, pb.y);
+          ctx.stroke();
+        }
       }
       ctx.globalAlpha = 1;
     }
@@ -1277,37 +1443,76 @@
       }
     }
 
+    function tracerTail(b, sec) {
+      return {
+        x: b.x - b.vx * sec,
+        y: b.y - b.vy * sec,
+        z: b.z - b.vz * sec
+      };
+    }
+
+    function drawTracer(pr, p2, glow, core, outerW, innerW) {
+      if (!pr) return;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      if (p2) {
+        ctx.strokeStyle = glow;
+        ctx.lineWidth = outerW;
+        ctx.shadowColor = glow;
+        ctx.shadowBlur = 18;
+        ctx.beginPath();
+        ctx.moveTo(pr.x, pr.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = core;
+        ctx.lineWidth = innerW;
+        ctx.beginPath();
+        ctx.moveTo(pr.x, pr.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+      }
+      ctx.fillStyle = core;
+      ctx.shadowColor = glow;
+      ctx.shadowBlur = 14;
+      ctx.beginPath();
+      ctx.arc(pr.x, pr.y, Math.max(3, innerW * 0.7), 0, 6.28);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+
     function drawProjectiles() {
-      var i, b, v, pr, m, k, a, p2, started;
-      ctx.lineWidth = 2;
+      var i, b, v, pr, m, k, a, p2, started, tail;
       for (i = 0; i < world.bullets.length; i++) {
         b = world.bullets[i];
         v = worldToView(b.x, b.y, b.z);
         pr = v ? project(v) : null;
         if (!pr) continue;
-        ctx.strokeStyle = '#fff3a0';
-        ctx.beginPath();
-        ctx.moveTo(pr.x, pr.y);
-        var v2 = worldToView(b.x - b.vx * 0.03, b.y - b.vy * 0.03, b.z - b.vz * 0.03);
-        p2 = v2 ? project(v2) : null;
-        if (p2) ctx.lineTo(p2.x, p2.y); else ctx.lineTo(pr.x, pr.y + 4);
-        ctx.stroke();
-        ctx.fillStyle = '#fff';
-        ctx.fillRect(pr.x - 1, pr.y - 1, 2, 2);
+        tail = tracerTail(b, 0.2);
+        p2 = (function () { var vv = worldToView(tail.x, tail.y, tail.z); return vv ? project(vv) : null; })();
+        drawTracer(pr, p2, 'rgba(255, 220, 80, 0.45)', '#fffce0', 14, 5);
       }
-      ctx.lineWidth = 1.5;
       for (i = 0; i < world.eBullets.length; i++) {
         b = world.eBullets[i];
         v = worldToView(b.x, b.y, b.z);
         pr = v ? project(v) : null;
         if (!pr) continue;
-        ctx.fillStyle = '#ff5a4a';
-        ctx.fillRect(pr.x - 1.5, pr.y - 1.5, 3, 3);
+        tail = tracerTail(b, 0.18);
+        p2 = (function () { var vv = worldToView(tail.x, tail.y, tail.z); return vv ? project(vv) : null; })();
+        // Distinct magenta-red enemy rounds, large and glowing
+        drawTracer(pr, p2, 'rgba(255, 40, 90, 0.55)', '#ffd0e0', 16, 6);
+        ctx.fillStyle = '#ff2a4a';
+        ctx.beginPath();
+        ctx.arc(pr.x, pr.y, 5, 0, 6.28);
+        ctx.fill();
       }
       for (i = 0; i < world.missiles.length; i++) {
         m = world.missiles[i];
-        ctx.lineWidth = 1.4;
-        ctx.strokeStyle = m.friend ? 'rgba(125,255,210,0.7)' : 'rgba(255,80,80,0.75)';
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = m.friend ? 'rgba(125,255,210,0.85)' : 'rgba(255,80,80,0.9)';
+        ctx.shadowColor = ctx.strokeStyle;
+        ctx.shadowBlur = 12;
+        ctx.lineWidth = 4;
         ctx.beginPath();
         started = false;
         for (k = 0; k < m.trail.length; k++) {
@@ -1319,12 +1524,13 @@
           else ctx.lineTo(pr.x, pr.y);
         }
         ctx.stroke();
+        ctx.shadowBlur = 0;
         v = worldToView(m.x, m.y, m.z);
         pr = v ? project(v) : null;
         if (pr) {
           ctx.fillStyle = m.friend ? '#7dffd2' : '#ff3b3b';
           ctx.beginPath();
-          ctx.arc(pr.x, pr.y, 3, 0, 6.28);
+          ctx.arc(pr.x, pr.y, 5, 0, 6.28);
           ctx.fill();
         }
       }
@@ -1372,56 +1578,50 @@
     }
 
     function drawCockpit() {
-      ctx.strokeStyle = '#132028';
-      ctx.fillStyle = 'rgba(6, 12, 16, 0.92)';
+      // Thin frame only: corners and faint edge rails. No filled canopy, no dark center.
+      var m = 7, len = Math.min(W, H) * 0.08;
+      ctx.lineCap = 'square';
+      ctx.strokeStyle = 'rgba(125, 255, 210, 0.8)';
+      ctx.lineWidth = 2.2;
+      function corner(x, y, dx, dy) {
+        ctx.beginPath();
+        ctx.moveTo(x + dx * len, y);
+        ctx.lineTo(x, y);
+        ctx.lineTo(x, y + dy * len);
+        ctx.stroke();
+      }
+      corner(m, m, 1, 1);
+      corner(W - m, m, -1, 1);
+      corner(m, H - m, 1, -1);
+      corner(W - m, H - m, -1, -1);
+
+      ctx.strokeStyle = 'rgba(125, 255, 210, 0.22)';
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.moveTo(0, H * 0.62);
-      ctx.quadraticCurveTo(W * 0.18, H * 0.42, W * 0.5, H * 0.38);
-      ctx.quadraticCurveTo(W * 0.82, H * 0.42, W, H * 0.62);
-      ctx.lineTo(W, H);
-      ctx.lineTo(0, H);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.fillStyle = '#0c1418';
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.lineTo(W * 0.08, 0);
-      ctx.lineTo(W * 0.16, H * 0.45);
-      ctx.lineTo(0, H * 0.7);
-      ctx.closePath();
-      ctx.fill();
-      ctx.beginPath();
-      ctx.moveTo(W, 0);
-      ctx.lineTo(W * 0.92, 0);
-      ctx.lineTo(W * 0.84, H * 0.45);
-      ctx.lineTo(W, H * 0.7);
-      ctx.closePath();
-      ctx.fill();
-
-      ctx.strokeStyle = 'rgba(125,255,210,0.18)';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(W * 0.22, H * 0.08);
-      ctx.quadraticCurveTo(W * 0.5, H * 0.2, W * 0.78, H * 0.08);
+      ctx.moveTo(3, H * 0.2);
+      ctx.lineTo(3, H * 0.8);
+      ctx.moveTo(W - 3, H * 0.2);
+      ctx.lineTo(W - 3, H * 0.8);
       ctx.stroke();
 
-      var tx = 18, ty = H * 0.58, th = H * 0.22;
-      ctx.strokeStyle = 'rgba(125,255,210,0.45)';
-      ctx.strokeRect(tx, ty, 8, th);
+      ctx.strokeStyle = 'rgba(180, 230, 255, 0.28)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(W * 0.2, H * 0.05);
+      ctx.quadraticCurveTo(W * 0.5, H * 0.1, W * 0.8, H * 0.05);
+      ctx.stroke();
+
+      var tx = 10, ty = H * 0.62, th = H * 0.16;
+      ctx.strokeStyle = 'rgba(125,255,210,0.4)';
+      ctx.strokeRect(tx, ty, 6, th);
       var fillH = th * player.throttle;
       ctx.fillStyle = player.abT > 0 ? '#ffc14a' : '#7dffd2';
-      ctx.fillRect(tx, ty + th - fillH, 8, fillH);
+      ctx.fillRect(tx, ty + th - fillH, 6, fillH);
 
       if (player.hitFlash > 0) {
-        ctx.fillStyle = 'rgba(180,20,20,' + (player.hitFlash * 0.55) + ')';
+        ctx.fillStyle = 'rgba(180,20,20,' + (player.hitFlash * 0.35) + ')';
         ctx.fillRect(0, 0, W, H);
       }
-
-      ctx.fillStyle = 'rgba(0,0,0,0.08)';
-      var y;
-      for (y = 0; y < H; y += 3) ctx.fillRect(0, y, W, 1);
     }
 
     function render() {
@@ -1434,6 +1634,7 @@
       drawSky();
       if (mode === 'play' || mode === 'pause' || mode === 'over') {
         drawHorizonGround();
+        drawSpeedField();
         drawClouds();
         var list = world.enemies.slice().sort(function (a, b) {
           var va = worldToView(a.x, a.y, a.z);
@@ -1449,6 +1650,7 @@
       } else {
         if (!player) resetGame();
         drawHorizonGround();
+        drawSpeedField();
         drawClouds();
         drawCockpit();
       }
@@ -1623,7 +1825,14 @@
           await DeviceOrientationEvent.requestPermission();
         }
       } catch (err) {}
+      try {
+        if (typeof DeviceMotionEvent !== 'undefined' &&
+            typeof DeviceMotionEvent.requestPermission === 'function') {
+          await DeviceMotionEvent.requestPermission();
+        }
+      } catch (err) {}
       bindGyroListeners();
+      startGenericSensors();
       setTimeout(function () { calibrate(true); updateGyroStatus(); }, 180);
     }
 
@@ -1729,7 +1938,7 @@
     window.__dg = function () {
       return {
         mode: mode,
-        version: 'v3',
+        version: 'v5',
         throttle: player ? player.throttle : null,
         missiles: player ? player.missiles : null,
         locked: player ? player.locked : null,
@@ -1742,7 +1951,11 @@
         beta: gyro.beta,
         gamma: gyro.gamma,
         rawP: gyro.rawP,
-        rawR: gyro.rawR
+        rawR: gyro.rawR,
+        src: gyro.src,
+        nOri: gyro.nOri,
+        nMot: gyro.nMot,
+        nSen: gyro.nSen
       };
     };
     window.__dg.lockFire = function () {
@@ -1753,6 +1966,30 @@
       var before = player.missiles;
       launchPlayerMissile();
       return { before: before, after: player.missiles, lockedAfter: player.locked };
+    };
+    window.__dg.prepShot = function () {
+      player.y = 110;
+      player.pitch = -0.34;
+      player.roll = 0.1;
+      player.yaw = 0.12;
+      player.throttle = 0.95;
+      player.speed = 80;
+      var f = fwd(), r = right(), i, origin, aim, side;
+      for (i = 0; i < 12; i++) {
+        origin = { x: player.x + f.x * (6 + i * 0.4), y: player.y + f.y * 4 - 0.6, z: player.z + f.z * (6 + i * 0.4) };
+        fireGun(origin, f, true, rand(-18, 18));
+      }
+      for (i = 0; i < 8; i++) {
+        side = (i % 2 ? 1 : -1) * (8 + i * 3);
+        origin = {
+          x: player.x + f.x * (50 + i * 8) + r.x * side,
+          y: player.y + rand(-6, 10),
+          z: player.z + f.z * (50 + i * 8) + r.z * side
+        };
+        aim = { x: player.x - origin.x, y: player.y - origin.y, z: player.z - origin.z };
+        fireGun(origin, aim, false, rand(-8, 8));
+      }
+      return { bullets: world.bullets.length, eBullets: world.eBullets.length, pitch: player.pitch };
     };
     resetGame();
     resize();
